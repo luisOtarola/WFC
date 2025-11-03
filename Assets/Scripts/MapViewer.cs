@@ -48,11 +48,7 @@ public class MapViewer : MonoBehaviour
 
         // Limpia hijos previos
         foreach (Transform child in transform)
-            #if UNITY_EDITOR
             DestroyImmediate(child.gameObject);
-            #else
-            Destroy(child.gameObject);
-            #endif
 
         // Calcular origen
         Vector2 origin = Vector2.zero;
@@ -84,10 +80,17 @@ public class MapViewer : MonoBehaviour
             }
             else if (useColorFallback)
             {
-                sr.sprite = null; // o sprite por defecto
+                sr.sprite = null; // usa el sprite por defecto del prefab o deja null
                 sr.color = ColorFromId(id);
             }
+            else
+            {
+                // Sin sprite y sin fallback → deja tal cual
+                // Puedes loguear si quieres:
+                // Debug.LogWarning($"Sin sprite para id {id}. Activa useColorFallback o agrega sprite.");
+            }
 
+            // Ajustar escala si el sprite es 1x1 unidad, esto deja cada celda en cellSize
             go.transform.localScale = new Vector3(cellSize.x, cellSize.y, 1f);
         }
 
@@ -139,6 +142,7 @@ public class MapViewer : MonoBehaviour
         if (cam == null) return;
 
         cam.orthographic = true;
+        // Centro del map
         Vector3 center = (centerMap)
             ? new Vector3(0f, 0f, -10f)
             : new Vector3((width - 1) * 0.5f * cellSize.x, (height - 1) * 0.5f * cellSize.y, -10f);
@@ -146,6 +150,7 @@ public class MapViewer : MonoBehaviour
 
         float sizeX = (width * cellSize.x) * 0.5f + paddingAround;
         float sizeY = (height * cellSize.y) * 0.5f + paddingAround;
+        // En ortográfico, size controla la altura visible/2
         cam.orthographicSize = Mathf.Max(sizeX * cam.pixelHeight / cam.pixelWidth, sizeY);
     }
 
@@ -161,6 +166,7 @@ public class MapViewer : MonoBehaviour
             case 4: return new Color(0.15f, 0.5f, 0.2f); // árbol
             case 5: return new Color(0.8f, 1f, 0.6f); // hierba
             default:
+                // colores distintos para ids fuera de 1..5
                 UnityEngine.Random.InitState(id * 99991);
                 return new Color(UnityEngine.Random.value, UnityEngine.Random.value, UnityEngine.Random.value);
         }

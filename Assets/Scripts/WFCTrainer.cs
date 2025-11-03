@@ -5,12 +5,12 @@ using UnityEngine;
 public class WFCTrainer : MonoBehaviour
 {
     [Header("Entrada")]
-    public TextAsset inputMatrix;   // arrastra tu .txt (IDs separados por espacio/tab/coma)
+    public TextAsset inputMatrix;   // arrastra entrada.txt aquí
     [Tooltip("Si quieres tratar bordes como torus (envolver). Normalmente OFF.")]
     public bool wrapEdges = false;
 
     [Header("Salida")]
-    public WFCGrid target;          // arrastra tu WFCGrid en la escena
+    public WFCGrid target;          // arrastra tu WFCGrid
     public bool logDebug = true;
 
     void Start()
@@ -50,7 +50,7 @@ public class WFCTrainer : MonoBehaviour
 
         if (logDebug) Debug.Log($"Matriz de ejemplo leída: {w}x{h}");
 
-        // 2) Frecuencias -> pesos globales (prior)
+        // 2) Frecuencias -> pesos globales
         Dictionary<int, int> freq = new();
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++)
@@ -64,78 +64,53 @@ public class WFCTrainer : MonoBehaviour
         Dictionary<int, float> weight = freq.ToDictionary(kv => kv.Key, kv => kv.Value / total);
 
         if (logDebug)
-            foreach (var kv in weight) Debug.Log($"Tile {kv.Key}: peso {kv.Value:F3}");
+            foreach (var kv in weight) Debug.Log($"Tile {kv.Key}: peso {kv.Value:F2}");
 
-        // 3) Conteos de adyacencia direccional (simetría incluida)
-        // counts[a][dir][b] = veces que vimos b al dir de a
-        Dictionary<int, Dictionary<WFCGrid.Dir, Dictionary<int, int>>> counts = new();
-
-        void AddCount(int a, WFCGrid.Dir d, int b)
-        {
-            if (!counts.ContainsKey(a)) counts[a] = new Dictionary<WFCGrid.Dir, Dictionary<int, int>>();
-            if (!counts[a].ContainsKey(d)) counts[a][d] = new Dictionary<int, int>();
-            if (!counts[a][d].ContainsKey(b)) counts[a][d][b] = 0;
-            counts[a][d][b]++;
-        }
+        // 3) Adyacencias observadas (derecha y abajo)
+        Dictionary<int, HashSet<int>> rightOf = new(); // rightOf[a] = {b}
+        Dictionary<int, HashSet<int>> downOf  = new(); // downOf[a]  = {b}
 
         for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++)
         {
             int a = M[y, x];
 
-            // right
+            // Vecino a la derecha
             int rx = x + 1, ry = y;
             if (wrapEdges) rx = (x + 1) % w;
             if (rx >= 0 && rx < w)
             {
                 int b = M[ry, rx];
-                AddCount(a, WFCGrid.Dir.Right, b);
-                AddCount(b, WFCGrid.Dir.Left,  a); // simétrica
+                if (!rightOf.ContainsKey(a)) rightOf[a] = new HashSet<int>();
+                rightOf[a].Add(b);
             }
 
-            // down
+            // Vecino abajo
             int dx = x, dy = y + 1;
             if (wrapEdges) dy = (y + 1) % h;
             if (dy >= 0 && dy < h)
             {
                 int b = M[dy, dx];
-                AddCount(a, WFCGrid.Dir.Down, b);
-                AddCount(b, WFCGrid.Dir.Up,   a); // simétrica
+                if (!downOf.ContainsKey(a)) downOf[a] = new HashSet<int>();
+                downOf[a].Add(b);
             }
         }
 
-        // 4) Normalizar a probabilidades condicionales con smoothing (Laplace)
-        float alpha = 1f; // evita ceros cuando no tienes ejemplos suficientes
+        // 4) Invertir para obtener izquierda y arriba (simetría)
+        // leftOf[b] contiene a todos los a tales que b aparece a la derecha de a
+        Dictionary<int, HashSet<int>> leftOf  = Invert(rightOf);
+        Dictionary<int, HashSet<int>> upOf    = Invert(downOf);
+
+        // Relleno de seguridad: si alguna dirección quedó vacía, permitir todos los ids observados
         int[] allIds = freq.Keys.OrderBy(k => k).ToArray();
+        HashSet<int> allSet = new(allIds);
 
-        var condProb = new Dictionary<int, Dictionary<WFCGrid.Dir, Dictionary<int, float>>>();
-        foreach (int a in allIds)
+        HashSet<int> GetOrAll(Dictionary<int, HashSet<int>> map, int id)
         {
-            condProb[a] = new Dictionary<WFCGrid.Dir, Dictionary<int, float>>();
-            foreach (WFCGrid.Dir d in System.Enum.GetValues(typeof(WFCGrid.Dir)))
-            {
-                var map = (counts.ContainsKey(a) && counts[a].ContainsKey(d)) ? counts[a][d] : new Dictionary<int, int>();
-                float denom = map.Values.Sum() + alpha * allIds.Length;
-
-                var probMap = new Dictionary<int, float>();
-                foreach (int b in allIds)
-                {
-                    int c = map.ContainsKey(b) ? map[b] : 0;
-                    probMap[b] = (c + alpha) / Mathf.Max(denom, 1e-6f); // P(b | a, d)
-                }
-                condProb[a][d] = probMap;
-            }
+            return map.TryGetValue(id, out var set) && set.Count > 0 ? set : allSet;
         }
 
-        // 5) Construir reglas duras (sets compatibles) a partir de keys observadas
-        HashSet<int> AllSet = new(allIds);
-        HashSet<int> KeysOrAll(int a, WFCGrid.Dir d)
-        {
-            if (counts.ContainsKey(a) && counts[a].ContainsKey(d) && counts[a][d].Count > 0)
-                return new HashSet<int>(counts[a][d].Keys);
-            return AllSet; // fallback para no bloquear
-        }
-
+        // 5) Construir las reglas del WFCGrid con esos pesos y sets
         var newRules = new List<WFCGrid.TileRule>();
         foreach (int id in allIds)
         {
@@ -143,10 +118,10 @@ public class WFCTrainer : MonoBehaviour
             r.id = id;
             r.weight = weight[id];
 
-            r.right = KeysOrAll(id, WFCGrid.Dir.Right).ToArray();
-            r.left  = KeysOrAll(id, WFCGrid.Dir.Left ).ToArray();
-            r.down  = KeysOrAll(id, WFCGrid.Dir.Down ).ToArray();
-            r.up    = KeysOrAll(id, WFCGrid.Dir.Up   ).ToArray();
+            r.right = GetOrAll(rightOf, id).ToArray();
+            r.left  = GetOrAll(leftOf,  id).ToArray();
+            r.down  = GetOrAll(downOf,  id).ToArray();
+            r.up    = GetOrAll(upOf,    id).ToArray();
 
             newRules.Add(r);
         }
@@ -154,9 +129,22 @@ public class WFCTrainer : MonoBehaviour
         // 6) Aplicar y generar
         target.rules = newRules;
         target.BuildRuleLookup();
-        target.SetDirectionalProbabilities(condProb);
         target.Generate();
 
-        if (logDebug) Debug.Log("WFC generado con reglas + probabilidades direccionales aprendidas.");
+        if (logDebug) Debug.Log("WFC generado con reglas y pesos aprendidos del txt.");
+    }
+
+    Dictionary<int, HashSet<int>> Invert(Dictionary<int, HashSet<int>> map)
+    {
+        var inv = new Dictionary<int, HashSet<int>>();
+        foreach (var (a, setB) in map)
+        {
+            foreach (int b in setB)
+            {
+                if (!inv.ContainsKey(b)) inv[b] = new HashSet<int>();
+                inv[b].Add(a);
+            }
+        }
+        return inv;
     }
 }

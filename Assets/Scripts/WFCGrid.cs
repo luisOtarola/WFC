@@ -11,7 +11,7 @@ public class WFCGrid : MonoBehaviour
     public class TileRule
     {
         public int id = 1;                 // 1..N
-        public float weight = 1f;          // peso global (prior)
+        public float weight = 1f;          // peso global
         public int[] up;                   // ids compatibles hacia arriba
         public int[] right;                // ids compatibles hacia derecha
         public int[] down;                 // ids compatibles hacia abajo
@@ -27,7 +27,7 @@ public class WFCGrid : MonoBehaviour
     public Sprite[] tileSprites;           // index = id-1
 
     [Header("Rules")]
-    public List<TileRule> rules;           // se llenan desde el trainer
+    public List<TileRule> rules;           // define reglas aquí desde el inspector
 
     private class Cell
     {
@@ -39,10 +39,6 @@ public class WFCGrid : MonoBehaviour
     private Cell[,] grid;
     private Dictionary<int, TileRule> ruleById;
 
-    // Probabilidades condicionales: P(neighborId | thisId, dir)
-    // condProb[thisId][dir][neighborId] = prob
-    private Dictionary<int, Dictionary<Dir, Dictionary<int, float>>> condProb;
-
     void Start()
     {
         BuildRuleLookup();
@@ -51,39 +47,21 @@ public class WFCGrid : MonoBehaviour
 
     public void BuildRuleLookup()
     {
-        if (rules == null) rules = new List<TileRule>();
         ruleById = rules.ToDictionary(r => r.id, r => r);
     }
-
-    public void SetDirectionalProbabilities(Dictionary<int, Dictionary<Dir, Dictionary<int, float>>> model)
-    {
-        condProb = model; // puede ser null si sólo quieres prior global
-    }
-
     public void Generate()
     {
         // Asegura que el diccionario esté listo
-        if (ruleById == null || ruleById.Count != (rules?.Count ?? 0))
+        if (ruleById == null || ruleById.Count != rules.Count)
             BuildRuleLookup();
 
         // Limpia si había uno anterior
         foreach (Transform child in transform) Destroy(child.gameObject);
 
-        if (cellPrefab == null)
-        {
-            Debug.LogError("WFCGrid: Asigna cellPrefab con SpriteRenderer.");
-            return;
-        }
-
         grid = new Cell[width, height];
 
         // Inicializa celdas: todas las opciones (todos los ids)
         var allIds = rules.Select(r => r.id).ToList();
-        if (allIds.Count == 0)
-        {
-            Debug.LogError("WFCGrid: No hay reglas (rules) cargadas.");
-            return;
-        }
 
         for (int y = 0; y < height; y++)
         for (int x = 0; x < width; x++)
@@ -161,16 +139,14 @@ public class WFCGrid : MonoBehaviour
         var cell = grid[x, y];
         if (cell.collapsed) return;
 
-        // Selección con probabilidades direccionales si hay vecinos colapsados,
-        // si no, usa prior global.
-        int chosen = ConditionalPick(x, y, cell.options);
+        // Muestreo ponderado por weight global del tile
+        int chosen = WeightedPick(cell.options);
         cell.options = new List<int> { chosen };
         cell.collapsed = true;
 
         SetSprite(cell, chosen);
     }
 
-    // Fallback: muestreo por prior global
     int WeightedPick(List<int> ids)
     {
         float total = 0f;
@@ -183,63 +159,6 @@ public class WFCGrid : MonoBehaviour
             if (r <= acc) return id;
         }
         return ids[^1];
-    }
-
-    // Usa prior global * probabilidades direccionales según vecinos ya colapsados
-    int ConditionalPick(int x, int y, List<int> candidates)
-    {
-        if (condProb == null) return WeightedPick(candidates);
-
-        // Vecinos ya colapsados por dirección
-        Dictionary<Dir, int?> neigh = new();
-        foreach (Dir d in Enum.GetValues(typeof(Dir)))
-        {
-            int nx = x, ny = y;
-            if (d == Dir.Up) ny--;
-            else if (d == Dir.Right) nx++;
-            else if (d == Dir.Down) ny++;
-            else if (d == Dir.Left) nx--;
-
-            if (!InBounds(nx, ny))
-            {
-                neigh[d] = null;
-                continue;
-            }
-
-            var ncell = grid[nx, ny];
-            neigh[d] = (ncell.collapsed && ncell.options.Count == 1) ? ncell.options[0] : (int?)null;
-        }
-
-        // score(id) = prior(id) * ∏_d P(neighbor|id, d) (sólo si hay vecino colapsado)
-        List<float> scores = new();
-        foreach (var id in candidates)
-        {
-            float score = Mathf.Max(ruleById[id].weight, 1e-6f); // prior global
-            foreach (var kv in neigh)
-            {
-                if (!kv.Value.HasValue) continue; // no hay info vecina
-                int neighborId = kv.Value.Value;
-
-                if (condProb.TryGetValue(id, out var dirMap) &&
-                    dirMap.TryGetValue(kv.Key, out var neighMap) &&
-                    neighMap.TryGetValue(neighborId, out var p))
-                {
-                    score *= Mathf.Max(p, 1e-6f); // evitar cero
-                }
-            }
-            scores.Add(score);
-        }
-
-        float total = scores.Sum();
-        if (total <= 0f) return WeightedPick(candidates);
-
-        float r2 = UnityEngine.Random.value * total, acc2 = 0f;
-        for (int i = 0; i < candidates.Count; i++)
-        {
-            acc2 += scores[i];
-            if (r2 <= acc2) return candidates[i];
-        }
-        return candidates[^1];
     }
 
     bool PropagateFrom(int sx, int sy)
@@ -267,7 +186,7 @@ public class WFCGrid : MonoBehaviour
 
                 // Opciones válidas del vecino, dado lo que hay en current
                 var allowed = ComputeAllowedForNeighbor(current.options, d);
-
+                // Intersecar con lo que ya tenía
                 int before = neighbor.options.Count;
                 neighbor.options = neighbor.options.Where(o => allowed.Contains(o)).ToList();
 
@@ -275,6 +194,7 @@ public class WFCGrid : MonoBehaviour
                 if (neighbor.options.Count < before)
                 {
                     q.Enqueue((nx, ny));
+                    // Renderizamos aproximado si quedó 1
                     if (neighbor.options.Count == 1) SetSprite(neighbor, neighbor.options[0]);
                 }
             }
@@ -284,7 +204,8 @@ public class WFCGrid : MonoBehaviour
 
     HashSet<int> ComputeAllowedForNeighbor(List<int> currentOptions, Dir towardNeighbor)
     {
-        // Unión de compatibles en 'towardNeighbor' para cada opción actual
+        // Para cada opción actual, tomar sus compatibles en 'towardNeighbor'
+        // y unirlos.
         HashSet<int> set = new();
         foreach (var cur in currentOptions)
         {
@@ -328,3 +249,4 @@ public class WFCGrid : MonoBehaviour
         sr.sprite = null;
     }
 }
+
